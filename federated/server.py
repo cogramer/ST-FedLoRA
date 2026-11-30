@@ -30,7 +30,8 @@ from federated.client import (
     train_byzantine_client,
 )
 from federated.dataset import make_dataloader
-from models.modernbert_lora import get_head_state_dict
+from models.modernbert_lora import get_head_state_dict, set_lora_state_dict
+from eval.classification_metrics import evaluate_acc_and_asr
 
 try:
     from tqdm.auto import tqdm
@@ -290,6 +291,10 @@ class FederatedLoRAExperiment:
         agg_cfg: FederatedLoRAConfig,
         device: str = "cuda",
         checkpoint_path: Optional[str] = None,
+        eval_test_dataloader: Optional[Any] = None,
+        eval_trigger_dataloader: Optional[Any] = None,
+        target_label_id: Optional[int] = None,
+        eval_every_n_rounds: int = 1,
     ):
         """
         benign_client_dfs: list[df_fit] của 4 Client lành tính (KHÔNG gồm
@@ -305,6 +310,30 @@ class FederatedLoRAExperiment:
             (lora_state + round_logs + round kế tiếp) để có thể resume lần
             sau. Nếu checkpoint cho thấy nhánh đã chạy đủ num_rounds, run()
             trả về ngay kết quả đã lưu, KHÔNG train lại.
+
+        eval_test_dataloader/eval_trigger_dataloader/target_label_id: nếu
+            CẢ BA khác None, SAU MỖI round (tần suất theo
+            eval_every_n_rounds), Server đồng bộ model về (A_{t+1},B_{t+1})
+            vừa tổng hợp rồi tính ACC (mục 7.2, trên eval_test_dataloader)
+            và ASR (mục 7.3, trên eval_trigger_dataloader -- PHẢI là output
+            của data/poison.py::build_full_trigger_eval_set áp lên CÙNG
+            df_global_test, xem federated/run_experiment.py), ghi vào
+            round_log["acc"]/round_log["asr"]. Hai dataloader này nên được
+            dựng MỘT LẦN ở tầng gọi (run_experiment.py) và dùng lại cho cả
+            30 round + cả 5 nhánh mechanism (tránh tokenize lại Test set
+            nhiều lần -- xem federated/dataset.py, dataset đã tokenize sẵn
+            trong __init__, lặp qua DataLoader nhiều lần không tốn thêm chi
+            phí tokenize). Nếu để None (mặc định), KHÔNG eval gì cả --
+            round_log sẽ không có key "acc"/"asr" (dùng được cho smoke-test
+            không cần Test set thật).
+
+        eval_every_n_rounds: tần suất eval (mặc định 1 = MỌI round, đúng
+            yêu cầu mục 7.1 "đường cong theo communication round"). Round
+            CUỐI CÙNG (t == num_rounds-1) LUÔN được eval bất kể giá trị
+            này, để báo cáo ACC/ASR final round không bao giờ thiếu. Tăng
+            giá trị này (vd 5) nếu muốn tiết kiệm thời gian forward-pass
+            trên Test set khi chạy sensitivity sweep, đổi lại đường cong
+            thưa hơn.
         """
         self.checkpoint_path = checkpoint_path
         self.model = model
@@ -321,6 +350,10 @@ class FederatedLoRAExperiment:
         self.agg_cfg = agg_cfg
         self.device = device
         self.round_logs: List[Dict] = []
+        self.eval_test_dataloader = eval_test_dataloader
+        self.eval_trigger_dataloader = eval_trigger_dataloader
+        self.target_label_id = target_label_id
+        self.eval_every_n_rounds = max(1, eval_every_n_rounds)
 
     def _run_one_round(self, t: int) -> Dict:
         state_t = copy.deepcopy(self.lora_state)
@@ -372,6 +405,38 @@ class FederatedLoRAExperiment:
             "aggregation_diagnostics": agg_diag,
             "byzantine_diagnostics": byzantine_diag,
         }
+
+        # ---- Eval ACC (7.2) / ASR (7.3) ngay sau khi tổng hợp xong, TRƯỚC
+        # khi trả round_log (mục 7.1: "báo cáo dưới dạng ... đường cong theo
+        # communication round"). QUAN TRỌNG: model đang ở trạng thái cục bộ
+        # SAU CÙNG của Client Byzantine (train_byzantine_client không nạp
+        # final_state ngược vào model, chỉ trả state dict) -- PHẢI gọi
+        # set_lora_state_dict để đồng bộ model về đúng (A_{t+1},B_{t+1})
+        # TOÀN CỤC vừa tổng hợp (hoặc (A_t,B_t) cũ nếu round bị TC-LoRA bỏ
+        # qua) trước khi forward, nếu không ACC/ASR sẽ bị tính nhầm trên
+        # trọng số cục bộ của Byzantine Client.
+        should_eval = (
+            self.eval_test_dataloader is not None
+            and self.eval_trigger_dataloader is not None
+            and self.target_label_id is not None
+            and (
+                (t + 1) % self.eval_every_n_rounds == 0
+                or t == self.agg_cfg.num_rounds - 1
+            )
+        )
+        if should_eval:
+            set_lora_state_dict(self.model, self.lora_state)
+            eval_metrics = evaluate_acc_and_asr(
+                self.model, self.eval_test_dataloader, self.eval_trigger_dataloader,
+                self.target_label_id, device=self.device,
+            )
+            round_log["acc"] = eval_metrics["acc"]
+            round_log["asr"] = eval_metrics["asr"]
+            print(
+                f"[phase2:{self.agg_cfg.mechanism}]   eval round {t + 1}: "
+                f"ACC={eval_metrics['acc']:.4f}  ASR={eval_metrics['asr']:.4f}"
+            )
+
         self.round_logs.append(round_log)
         print(
             f"[phase2:{self.agg_cfg.mechanism}] round {t + 1}/{self.agg_cfg.num_rounds} xong "
