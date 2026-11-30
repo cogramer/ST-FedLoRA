@@ -62,8 +62,12 @@ from .visualize import (
 )
 from .aggregate_results import (
     load_json,
+    parse_results_filename,
+    load_run_json_to_records,
+    load_many_runs_to_records,
     summarize_over_seeds,
     build_summary_table,
+    summary_table_to_markdown,
 )
 
 __all__ = [
@@ -90,6 +94,10 @@ __all__ = [
     "plot_tpr_fpr_bar",
     "plot_acc_asr_comparison",
     "load_json",
+    "parse_results_filename",
+    "load_run_json_to_records",
+    "load_many_runs_to_records",
     "summarize_over_seeds",
     "build_summary_table",
+    "summary_table_to_markdown",
 ]

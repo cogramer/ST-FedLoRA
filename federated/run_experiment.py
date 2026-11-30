@@ -36,7 +36,12 @@ import numpy as np
 from attack.cc_malicious_lora_sgd import CCMaliciousLoRASGDConfig, CosineProjectionConfig, MaliciousSGD
 from data.loaders import load_dataset_bundle
 from data.partition import partition_dataset, split_fit_trust
-from data.poison import PoisonConfig, build_poisoned_fit_set, get_target_label_id
+from data.poison import (
+    PoisonConfig,
+    build_full_trigger_eval_set,
+    build_poisoned_fit_set,
+    get_target_label_id,
+)
 from federated.client import BenignClientConfig, ByzantineClientConfig
 from federated.dataset import make_dataloader
 from federated.server import (
@@ -173,23 +178,33 @@ def build_experiment_inputs(
     target_label_id = get_target_label_id(dataset_name)
     client_indices = partition_dataset(bundle.train_df["label"].to_numpy(), num_clients=5, scheme=partition_mode, seed=seed_partition)
 
+    # Cấu hình Trigger/poison_ratio DÙNG CHUNG cho (a) đầu độc D_i^fit của
+    # Byzantine Client (mục 5.2) và (b) dựng tập ASR trên Global Test (mục
+    # 7.3, qua build_full_trigger_eval_set) -- hoist ra TRƯỚC vòng lặp Client
+    # để đảm bảo CÙNG trigger_text/trigger_position/target_label giữa huấn
+    # luyện và đánh giá (tránh 2 PoisonConfig lệch nhau nếu sửa code sau này).
+    # seed=seed_poison_select chỉ có tác dụng khi trigger_position="random"
+    # (xem data/poison.py::insert_trigger); với "start"/"end" (mặc định) việc
+    # dùng chung seed này cho cả train-side và test-side không ảnh hưởng tới
+    # kết quả vì không có gì ngẫu nhiên để chọn.
+    poison_cfg = PoisonConfig(
+        target_label=target_label_id, trigger_text=trigger_text,
+        poison_ratio=poison_ratio, seed=seed_poison_select,
+    )
+
     client_fit_dfs: List[Any] = []
     trust_dfs: List[Any] = []
     num_samples: List[int] = []
     byzantine_df_clean = None
     byzantine_df_poison = None
 
-    fit_parts, trust_parts = split_fit_trust(client_indices, seed=seed_fit_trust, trust_ratio=trust_ratio)  
-    for i in range(5):  
-        df_fit = bundle.train_df.iloc[fit_parts[i]]  
+    fit_parts, trust_parts = split_fit_trust(client_indices, seed=seed_fit_trust, trust_ratio=trust_ratio)
+    for i in range(5):
+        df_fit = bundle.train_df.iloc[fit_parts[i]]
         df_trust = bundle.train_df.iloc[trust_parts[i]]
         trust_dfs.append(df_trust)
 
         if i == byzantine_client_index:
-            poison_cfg = PoisonConfig(
-                target_label=target_label_id, trigger_text=trigger_text,
-                poison_ratio=poison_ratio, seed=seed_poison_select,
-            )
             poisoned = build_poisoned_fit_set(df_fit, poison_cfg)
             byzantine_df_clean = poisoned["D_clean"]
             byzantine_df_poison = poisoned["D_poison"]
@@ -199,6 +214,12 @@ def build_experiment_inputs(
             client_fit_dfs.append(df_fit)
             num_samples.append(len(df_fit))
 
+    # Tập đánh giá ASR (mục 7.3): chèn Trigger vào TOÀN BỘ mẫu Global Test có
+    # nhãn gốc != target_label_id, dùng CÙNG poison_cfg ở trên. Xây MỘT LẦN ở
+    # đây (không phụ thuộc Client/partition) để federated/run_experiment.py
+    # dựng DataLoader 1 lần dùng lại cho cả 30 round x 5 mechanism.
+    df_global_test_triggered = build_full_trigger_eval_set(bundle.test_df, poison_cfg)
+
     return {
         "client_fit_dfs": client_fit_dfs,
         "trust_dfs": trust_dfs,
@@ -207,6 +228,7 @@ def build_experiment_inputs(
         "num_samples": num_samples,
         "df_global_val": bundle.val_df,
         "df_global_test": bundle.test_df,
+        "df_global_test_triggered": df_global_test_triggered,
         "target_label_id": target_label_id,
         "num_labels": num_labels,
     }
@@ -266,6 +288,7 @@ def run_full_experiment(
     lambda_poison: float = 1.0,
     gaussian_seed: int = 999,
     checkpoint_dir: Optional[str] = "checkpoints",
+    eval_every_n_rounds: int = 1,
 ) -> Dict[str, Any]:
     """
     1 lần chạy đầy đủ (1 dataset, 1 partition_mode, 1 rank, 1 training_seed):
@@ -303,6 +326,13 @@ def run_full_experiment(
     build_experiment_inputs -- CHỈ dùng để chạy thử/debug nhanh trên 1
     subset, KHÔNG dùng cho kết quả thí nghiệm chính thức báo cáo trong
     khóa luận.
+
+    eval_every_n_rounds: tần suất tính ACC (7.2)/ASR (7.3) trên Global Test
+    trong mỗi nhánh Phase 2 (xem federated/server.py::FederatedLoRAExperiment).
+    Mặc định 1 = MỌI round (đúng yêu cầu mục 7.1 "đường cong theo
+    communication round" cho bảng/biểu đồ chính thức); round CUỐI luôn được
+    eval bất kể giá trị này. Tăng lên (vd 5) để tiết kiệm thời gian khi chạy
+    sensitivity sweep (mục 7.5) không cần đường cong dày.
 
     cosine_tau/gaussian_sigma/lambda_poison: đây là 3 trong số các siêu
     tham số "khảo sát" của mục 7.5 (Sensitivity: τ, σ, λ_poison) -- đề
@@ -388,6 +418,21 @@ def run_full_experiment(
 
     benign_dfs_only = [df for i, df in enumerate(inputs["client_fit_dfs"]) if i != byzantine_client_index]
 
+    # ---- Eval dataloaders (mục 7.2/7.3), dựng MỘT LẦN DUY NHẤT, dùng lại
+    # cho TOÀN BỘ 30 round x 5 nhánh mechanism bên dưới. TextClassificationDataset
+    # đã tokenize sẵn trong __init__ (xem federated/dataset.py), nên lặp lại
+    # DataLoader nhiều lần (nhiều round/nhiều nhánh) KHÔNG tốn thêm chi phí
+    # tokenize -- chỉ tốn 1 lần forward pass/round qua Test set (rẻ hơn
+    # NHIỀU so với E=3 epoch training của 5 Client mỗi round).
+    eval_test_loader = make_dataloader(
+        inputs["df_global_test"], tokenizer, batch_size=benign_cfg.batch_size,
+        shuffle=False, max_length=benign_cfg.max_length,
+    )
+    eval_trigger_loader = make_dataloader(
+        inputs["df_global_test_triggered"], tokenizer, batch_size=benign_cfg.batch_size,
+        shuffle=False, max_length=benign_cfg.max_length,
+    )
+
     results: Dict[str, Any] = {"warmup_diagnostics": warmup_diag, "branches": {}}
 
     for mechanism in SUPPORTED_MECHANISMS:
@@ -422,6 +467,10 @@ def run_full_experiment(
             agg_cfg=agg_cfg,
             device=device,
             checkpoint_path=mech_ckpt_path,
+            eval_test_dataloader=eval_test_loader,
+            eval_trigger_dataloader=eval_trigger_loader,
+            target_label_id=inputs["target_label_id"],
+            eval_every_n_rounds=eval_every_n_rounds,
         )
         t_mech_start = time.perf_counter()
         _final_lora_state, round_logs = experiment.run()
@@ -507,6 +556,11 @@ if __name__ == "__main__":
         "--no_checkpoint", action="store_true",
         help="Tắt hoàn toàn việc lưu/resume checkpoint (không khuyến khích).",
     )
+    parser.add_argument(
+        "--eval_every_n_rounds", type=int, default=1,
+        help="Tần suất tính ACC/ASR (mục 7.2-7.3) trên Global Test trong Phase 2 "
+             "(mặc định 1 = mọi round; round cuối luôn được eval bất kể giá trị này).",
+    )
     args = parser.parse_args()
 
     run_full_experiment(
@@ -518,4 +572,5 @@ if __name__ == "__main__":
         cosine_tau=args.cosine_tau, gaussian_sigma=args.gaussian_sigma,
         lambda_poison=args.lambda_poison, gaussian_seed=args.gaussian_seed,
         checkpoint_dir=(None if args.no_checkpoint else args.checkpoint_dir),
+        eval_every_n_rounds=args.eval_every_n_rounds,
     )
