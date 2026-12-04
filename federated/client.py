@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 from torch.optim import AdamW
@@ -37,7 +37,6 @@ from torch.optim import AdamW
 from attack.cc_malicious_lora_sgd import (
     MaliciousSGD,
     CCMaliciousLoRASGDConfig,
-    combine_local_loss,
     finalize_malicious_update,
     flatten_delta_state_dict,
 )
@@ -143,6 +142,10 @@ class ByzantineClientConfig:
     r_min: float = 1.0
     r_max: float = 5.0
     eps_v: float = 1e-8
+    # THÊM 2026-12-03, KHÔNG thuộc bảng mục 8 -- xem docstring
+    # attack.cc_malicious_lora_sgd.MaliciousSGD.__init__ (sửa NaN do velocity
+    # tăng không giới hạn, r_min=1.0 không cho co lại). None = tắt hẳn.
+    max_velocity_norm: Optional[float] = 10.0
 
 
 def _run_local_epochs(
@@ -179,8 +182,34 @@ def _run_local_epochs(
             labels_clean = batch_clean.pop("labels")
 
             optimizer.zero_grad()
+
+            # ---- FIX OOM (2026-12-03): bản trước forward CẢ HAI batch (clean
+            # + poison) rồi mới gọi loss_total.backward() MỘT LẦN DUY NHẤT
+            # trên loss_clean + lambda_poison*loss_poison -- autograd phải
+            # giữ NGUYÊN VẸN đồng thời 2 computation graph (của cả batch
+            # clean lẫn batch poison) cho tới khi backward() chạy, nên VRAM
+            # đỉnh gần như CỘNG DỒN của 2 forward pass thay vì 1. Đây là
+            # nguyên nhân OOM khi chạy full dataset (không subset) trên T4
+            # 15GB, xảy ra ngay batch đầu tiên của round 1 main malicious
+            # run (log phase2_report.docx: OOM ở forward batch_poison, ngay
+            # sau khi shadow run -- vốn chỉ forward batch clean -- chạy qua
+            # được bình thường).
+            #
+            # Sửa: gọi .backward() NGAY sau mỗi forward, giải phóng graph
+            # của batch đó trước khi forward batch tiếp theo (gradient
+            # accumulation chuẩn của PyTorch -- mỗi .backward() CỘNG DỒN vào
+            # p.grad thay vì ghi đè, vì đã optimizer.zero_grad() một lần ở
+            # đầu vòng lặp batch). Do đạo hàm tuyến tính, tổng
+            # d(loss_clean)/dθ + d(lambda_poison*loss_poison)/dθ cộng dồn
+            # qua 2 lần backward() CHÍNH XÁC BẰNG gradient của
+            # loss_clean + lambda_poison*loss_poison tính trong MỘT lần
+            # backward() -- không đổi công thức L_local mục 5.2, chỉ đổi
+            # cách autograd quản lý bộ nhớ (cùng kỹ thuật dùng để sửa OOM
+            # của compute_validation_descent_direction/TC-LoRA, xem ghi chú
+            # ở hàm đó bên dưới trong file này).
             out_clean = model(**batch_clean, labels=labels_clean)
             loss_clean = out_clean.loss
+            loss_clean.backward()
 
             if poison_iter is not None:
                 batch_poison = next(poison_iter)
@@ -188,16 +217,28 @@ def _run_local_epochs(
                 labels_poison = batch_poison.pop("labels")
                 out_poison = model(**batch_poison, labels=labels_poison)
                 loss_poison = out_poison.loss
+                (cfg.lambda_poison * loss_poison).backward()
             else:
                 loss_poison = torch.zeros((), device=loss_clean.device)
 
-            loss_total = combine_local_loss(loss_clean, loss_poison, cfg.lambda_poison)
-            loss_total.backward()
             optimizer.step()
 
             running_loss_clean += loss_clean.item()
             running_loss_poison += loss_poison.item()
             num_batches += 1
+            # ---- Diagnostics clip velocity (THÊM 2026-12-03, sửa NaN): chỉ
+            # MaliciousSGD có 2 thuộc tính này (AdamW của benign client
+            # không có) -- in ra MỖI khi clip kích hoạt để user quan sát và
+            # tự hiệu chỉnh max_velocity_norm (xem docstring
+            # attack.cc_malicious_lora_sgd.MaliciousSGD.__init__), KHÔNG in
+            # mỗi batch để tránh ngập log khi KHÔNG clip (trường hợp bình
+            # thường, mong đợi đa số batch).
+            if getattr(optimizer, "last_step_clipped", False):
+                print(
+                    f"[{role_tag}] batch {num_batches}: velocity norm="
+                    f"{optimizer.last_step_velocity_norm:.4f} VƯỢT max_velocity_norm "
+                    f"-> đã clip (tổng số lần clip từ đầu tới giờ: {optimizer.num_clipped_steps})"
+                )
             if hasattr(pbar, "set_postfix"):
                 pbar.set_postfix(
                     loss_clean=f"{running_loss_clean / num_batches:.4f}",
@@ -263,6 +304,7 @@ def train_byzantine_client(
         [p for p in model.parameters() if p.requires_grad],
         lr=cfg.lr_malicious, beta=cfg.beta, gamma=cfg.gamma,
         r_min=cfg.r_min, r_max=cfg.r_max, eps_v=cfg.eps_v,
+        max_velocity_norm=cfg.max_velocity_norm,
     )
     _run_local_epochs(
         model, shadow_loader, loader_poison=[], optimizer=shadow_optimizer, cfg=cfg, device=device,
