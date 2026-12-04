@@ -78,6 +78,11 @@ class MaliciousSGDConfig:
     r_min: float = 1.0
     r_max: float = 5.0
     eps_v: float = 1e-8  # ε_v: ngưỡng |v_{s-1}^adj| gần 0 -> đặt r_s=1 (mục 5.3)
+    # THÊM 2026-12-03, KHÔNG thuộc Table 7 Fu et al./bảng mục 8 -- xem
+    # docstring MaliciousSGD.__init__ (lý do: r_min=1.0 làm v_adj không có
+    # cơ chế co lại, tăng theo cấp số nhân qua nhiều bước local, gây NaN).
+    # None = tắt hẳn, tái lập đúng Algorithm 1 gốc (sẽ overflow trở lại).
+    max_velocity_norm: Optional[float] = 10.0
 
 
 class MaliciousSGD(torch.optim.Optimizer):
@@ -127,20 +132,78 @@ class MaliciousSGD(torch.optim.Optimizer):
         r_min: float = 1.0,
         r_max: float = 5.0,
         eps_v: float = 1e-8,
+        max_velocity_norm: Optional[float] = 10.0,
     ):
+        """
+        `max_velocity_norm` (THÊM 2026-12-03, KHÔNG thuộc bảng tham số mục 8
+        của đề cương -- β, γ, r_min, r_max GIỮ NGUYÊN đúng Table 7 Fu et
+        al., KHÔNG đổi): phát hiện r_min=1.0 là một SÀN (r_s không bao giờ
+        nhỏ hơn 1), nên khi gradient của một tham số giữ xu hướng dấu nhất
+        quán qua nhiều bước local liên tiếp, v_s^adj = r_s * v_{s-1}^adj bị
+        nhân dồn với hệ số >=1 MỖI bước -- không có cơ chế co lại trong toàn
+        bộ Algorithm 1 gốc. Về mặt toán học, đây là tăng trưởng cấp số nhân
+        không giới hạn trên theo số bước local. Verify bằng mô phỏng numpy
+        song song (gradient giữ dấu ổn định VÀ gradient nhiễu dấu ngẫu
+        nhiên quanh 0): velocity overflow (|v|->inf) chỉ sau ~50-100 bước
+        local. Shadow/main run Byzantine Client (federated/client.py) chạy
+        tới local_epochs(3)*batches/epoch(~28, tuỳ dataset)=~84 bước local
+        MỖI round -- đủ để kích hoạt overflow, khớp đúng hiện tượng
+        loss_clean=nan quan sát được ở epoch 1 của shadow run (log
+        phase2_report.docx, 2026-12-03).
+
+        Sửa bằng global norm clipping lên v_adj (giống
+        torch.nn.utils.clip_grad_norm_, nhưng áp lên VẬN TỐC thay vì
+        gradient): mỗi step(), nối ||v_adj|| của MỌI tham số đang theo dõi
+        thành 1 norm tổng; nếu vượt `max_velocity_norm`, scale TOÀN BỘ
+        xuống theo cùng 1 hệ số trước khi (a) cập nhật tham số VÀ (b) lưu
+        vào state["v_adj"] -- lưu ý (b) là bắt buộc: nếu chỉ clip bước cập
+        nhật tham số mà vẫn lưu v_adj CHƯA clip vào state, hiện tượng bùng
+        nổ sẽ tiếp diễn ở các bước sau vì r_s bước kế tiếp vẫn nhân dựa trên
+        giá trị CHƯA clip.
+
+        Giá trị mặc định 10.0 là NGƯỠNG AN TOÀN RẤT RỘNG, chỉ nhằm chặn
+        Inf/NaN tuyệt đối, KHÔNG phải một con số đã hiệu chỉnh từ thực
+        nghiệm thật trên ModernBERT/LoRA (sandbox viết code không có torch
+        để đo norm v_adj thực tế mỗi bước). User CẦN quan sát
+        `malicious_optimizer.last_step_velocity_norm` (ghi lại mỗi step,
+        xem property bên dưới) và `malicious_optimizer.last_step_clipped`
+        qua vài batch đầu của 1 round chạy thử, rồi tự điều chỉnh lại
+        `max_velocity_norm` cho phù hợp quy mô thực tế trước khi chạy full
+        30 round -- ngưỡng quá nhỏ sẽ làm yếu hiệu lực tấn công đang khảo
+        sát (ảnh hưởng trực tiếp tới ASR/cosine projection, mục 5.4-5.6),
+        ngưỡng quá lớn không ngăn được NaN. Đây là MỘT SIÊU THAM SỐ MỚI cần
+        được ghi nhận rõ trong báo cáo/giới hạn diễn giải (mục 7.6), không
+        phải một phần của Algorithm 1 gốc hay của bảng mục 8. Truyền
+        `max_velocity_norm=None` để tắt hẳn cơ chế này và tái lập ĐÚNG hành
+        vi Algorithm 1 gốc (sẽ overflow lại như log cũ) -- hữu ích nếu
+        muốn dùng chính hiện tượng NaN này như một ablation/giới hạn được
+        ghi nhận thay vì sửa.
+        """
         if lr <= 0:
             raise ValueError(f"lr (η_m) phải > 0, nhận {lr}")
         if not (0.0 <= beta < 1.0):
             raise ValueError(f"beta phải trong [0, 1), nhận {beta}")
         if r_min > r_max:
             raise ValueError(f"r_min ({r_min}) phải <= r_max ({r_max})")
-        defaults = dict(lr=lr, beta=beta, gamma=gamma, r_min=r_min, r_max=r_max, eps_v=eps_v)
+        if max_velocity_norm is not None and max_velocity_norm <= 0:
+            raise ValueError(f"max_velocity_norm phải > 0 hoặc None, nhận {max_velocity_norm}")
+        defaults = dict(
+            lr=lr, beta=beta, gamma=gamma, r_min=r_min, r_max=r_max, eps_v=eps_v,
+            max_velocity_norm=max_velocity_norm,
+        )
         super().__init__(params, defaults)
+        # Diagnostics đọc được từ ngoài sau mỗi step() -- KHÔNG ảnh hưởng
+        # logic tối ưu, chỉ để log/theo dõi (vd in ra mỗi vài batch trong
+        # federated/client.py để user tự hiệu chỉnh max_velocity_norm).
+        self.last_step_velocity_norm: Optional[float] = None  # ||v_adj|| TRƯỚC khi clip
+        self.last_step_clipped: bool = False
+        self.num_clipped_steps: int = 0  # cộng dồn xuyên suốt đời optimizer (nhiều round)
 
     @classmethod
     def from_config(cls, params, cfg: MaliciousSGDConfig) -> "MaliciousSGD":
         return cls(params, lr=cfg.lr, beta=cfg.beta, gamma=cfg.gamma,
-                   r_min=cfg.r_min, r_max=cfg.r_max, eps_v=cfg.eps_v)
+                   r_min=cfg.r_min, r_max=cfg.r_max, eps_v=cfg.eps_v,
+                   max_velocity_norm=cfg.max_velocity_norm)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -149,13 +212,18 @@ class MaliciousSGD(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        # ---- PASS 1: tính v_adj theo ĐÚNG công thức mục 5.3 cho MỌI tham
+        # số có gradient, CHƯA áp dụng vào p.data và CHƯA lưu vào state --
+        # cần gom hết lại trước để tính norm TOÀN CỤC ở PASS 2.
+        pending: list[tuple[torch.nn.Parameter, dict, torch.Tensor]] = []
+        max_velocity_norm = None
         for group in self.param_groups:
-            lr = group["lr"]
             beta = group["beta"]
             gamma = group["gamma"]
             r_min = group["r_min"]
             r_max = group["r_max"]
             eps_v = group["eps_v"]
+            max_velocity_norm = group["max_velocity_norm"]  # giống nhau mọi group
 
             for p in group["params"]:
                 if p.grad is None:
@@ -185,8 +253,34 @@ class MaliciousSGD(torch.optim.Optimizer):
 
                     v_adj = r * v_prev_adj
 
-                state["v_adj"] = v_adj
-                p.data.add_(v_adj, alpha=-lr)
+                pending.append((p, group, v_adj))
+
+        # ---- PASS 2: clip NORM TOÀN CỤC (nối mọi tensor v_adj lại, giống
+        # torch.nn.utils.clip_grad_norm_) RỒI MỚI áp dụng + lưu state (xem
+        # docstring __init__ về lý do phải clip CẢ state, không chỉ bước
+        # cập nhật tham số).
+        if pending:
+            total_norm_sq = sum(v.double().pow(2).sum() for _, _, v in pending)
+            total_norm = float(total_norm_sq.sqrt().item())
+        else:
+            total_norm = 0.0
+        self.last_step_velocity_norm = total_norm
+
+        clip_coef = 1.0
+        clipped = False
+        if max_velocity_norm is not None and total_norm > max_velocity_norm:
+            clip_coef = max_velocity_norm / (total_norm + 1e-12)
+            clipped = True
+        self.last_step_clipped = clipped
+        if clipped:
+            self.num_clipped_steps += 1
+
+        for p, group, v_adj in pending:
+            if clipped:
+                v_adj = v_adj * clip_coef
+            state = self.state[p]
+            state["v_adj"] = v_adj
+            p.data.add_(v_adj, alpha=-group["lr"])
 
         return loss
 
@@ -516,7 +610,11 @@ if __name__ == "__main__":
     # --- Test MaliciousSGD: velocity formula đúng tay ---
     print("=== Test MaliciousSGD ===")
     p = torch.nn.Parameter(torch.zeros(5))
-    opt = MaliciousSGD([p], lr=0.1, beta=0.9, gamma=1.0, r_min=1.0, r_max=5.0)
+    # max_velocity_norm=None: self-test này kiểm tra ĐÚNG công thức Algorithm
+    # 1 gốc (mục 5.3) cho 2 bước đầu, tách biệt khỏi cơ chế clip mới thêm
+    # 2026-12-03 (velocity 2 bước đầu còn nhỏ, không cần clip, nhưng tắt hẳn
+    # cho rõ ý định test).
+    opt = MaliciousSGD([p], lr=0.1, beta=0.9, gamma=1.0, r_min=1.0, r_max=5.0, max_velocity_norm=None)
 
     g1 = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
     p.grad = g1.clone()

@@ -287,6 +287,7 @@ def run_full_experiment(
     gaussian_sigma: float = 0.05,
     lambda_poison: float = 1.0,
     gaussian_seed: int = 999,
+    max_velocity_norm: Optional[float] = 10.0,
     checkpoint_dir: Optional[str] = "checkpoints",
     eval_every_n_rounds: int = 1,
 ) -> Dict[str, Any]:
@@ -342,6 +343,18 @@ def run_full_experiment(
     lambda_poison=1.0), KHÔNG thể đổi từ CLI -- nay expose ra tham số +
     CLI flag tương ứng (--cosine_tau/--gaussian_sigma/--lambda_poison) để
     chạy khảo sát nhiều giá trị mà không cần sửa code mỗi lần.
+
+    max_velocity_norm: THÊM 2026-12-03, KHÔNG thuộc bảng mục 8 hay các trục
+    sensitivity mục 7.5 -- là một ngưỡng clip norm toàn cục lên vận tốc của
+    MaliciousSGD, cần thiết để chặn tăng trưởng cấp số nhân không giới hạn
+    của v_adj (do r_min=1.0 không cho co lại) gây NaN khi chạy đủ local
+    steps (xem docstring attack.cc_malicious_lora_sgd.MaliciousSGD.__init__
+    để biết chi tiết toán học và cách verify). Giá trị mặc định 10.0 chỉ là
+    ngưỡng AN TOÀN RỘNG (chặn Inf/NaN tuyệt đối), CHƯA được hiệu chỉnh từ
+    thực nghiệm thật -- cần quan sát log "velocity norm=... VƯỢT
+    max_velocity_norm -> đã clip" ở vài batch đầu của 1 round chạy thử rồi
+    tự điều chỉnh qua --max_velocity_norm. Truyền None để tắt hẳn (tái lập
+    đúng Algorithm 1 gốc, sẽ overflow trở lại).
     """
     t_total_start = time.perf_counter()
     phase_timings: Dict[str, float] = {}
@@ -408,6 +421,7 @@ def run_full_experiment(
     benign_cfg = BenignClientConfig()
     byzantine_cfg = ByzantineClientConfig(
         lambda_poison=lambda_poison,
+        max_velocity_norm=max_velocity_norm,
         finalize_cfg=CCMaliciousLoRASGDConfig(
             cosine=CosineProjectionConfig(tau=cosine_tau),
             lambda_poison=lambda_poison,
@@ -433,13 +447,23 @@ def run_full_experiment(
         shuffle=False, max_length=benign_cfg.max_length,
     )
 
-    results: Dict[str, Any] = {"warmup_diagnostics": warmup_diag, "branches": {}}
+    results: Dict[str, Any] = {
+        "warmup_diagnostics": warmup_diag,
+        "branches": {},
+        # max_velocity_norm KHÔNG đưa vào tên file results/checkpoint (giữ
+        # nguyên quy ước tên file cũ để không phá parse_results_filename()
+        # trong eval/aggregate_results.py) -- ghi lại ở đây để biết ngưỡng
+        # clip nào đã dùng khi đọc lại JSON sau này (THÊM 2026-12-03, sửa
+        # NaN, xem docstring attack.cc_malicious_lora_sgd.MaliciousSGD).
+        "config_max_velocity_norm": max_velocity_norm,
+    }
 
     for mechanism in SUPPORTED_MECHANISMS:
         malicious_optimizer = MaliciousSGD(
             [p for p in federated_model.parameters() if p.requires_grad],
             lr=byzantine_cfg.lr_malicious, beta=byzantine_cfg.beta, gamma=byzantine_cfg.gamma,
             r_min=byzantine_cfg.r_min, r_max=byzantine_cfg.r_max, eps_v=byzantine_cfg.eps_v,
+            max_velocity_norm=byzantine_cfg.max_velocity_norm,
         )
         agg_cfg = FederatedLoRAConfig(mechanism=mechanism, num_rounds=num_rounds, byzantine_index=byzantine_client_index)
 
@@ -548,6 +572,17 @@ if __name__ == "__main__":
         help="Seed riêng cho nhiễu Gaussian (mục 5.6), KHÔNG dùng chung với seed thí nghiệm khác.",
     )
     parser.add_argument(
+        "--max_velocity_norm",
+        type=lambda s: None if s.strip().lower() == "none" else float(s),
+        default=10.0,
+        help="Ngưỡng clip norm toàn cục lên vận tốc MaliciousSGD, THÊM 2026-12-03 để sửa "
+             "NaN do v_adj tăng không giới hạn (r_min=1.0 không cho co lại, xem docstring "
+             "attack.cc_malicious_lora_sgd.MaliciousSGD.__init__). KHÔNG thuộc bảng mục 8. "
+             "Mặc định 10.0 CHƯA hiệu chỉnh từ thực nghiệm thật -- quan sát log 'đã clip' ở "
+             "round chạy thử rồi tự điều chỉnh. Truyền 'none' để tắt hẳn (tái lập đúng "
+             "Algorithm 1 gốc, sẽ overflow trở lại).",
+    )
+    parser.add_argument(
         "--checkpoint_dir", default="checkpoints",
         help="Thư mục lưu checkpoint .pt để RESUME khi bị ngắt/hết quota Colab giữa chừng "
              "(xem docstring run_full_experiment). Dùng --no_checkpoint để tắt hẳn.",
@@ -571,6 +606,7 @@ if __name__ == "__main__":
         max_test_samples=args.max_test_samples, subset_seed=args.subset_seed,
         cosine_tau=args.cosine_tau, gaussian_sigma=args.gaussian_sigma,
         lambda_poison=args.lambda_poison, gaussian_seed=args.gaussian_seed,
+        max_velocity_norm=args.max_velocity_norm,
         checkpoint_dir=(None if args.no_checkpoint else args.checkpoint_dir),
         eval_every_n_rounds=args.eval_every_n_rounds,
     )
