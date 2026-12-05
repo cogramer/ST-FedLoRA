@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 from torch.optim import AdamW
 
-from attack.cc_malicious_lora_sgd import compute_delta_state_dict
+from attack.cc_malicious_lora_sgd import compute_delta_state_dict, flatten_delta_state_dict
 from federated.aggregation import run_aggregator
 from federated.aggregation.base import weighted_average_state_dicts
 from federated.aggregation.tc_lora import consistency_matrix
@@ -388,6 +388,29 @@ class FederatedLoRAExperiment:
         # Server: delta mỗi Client so với state_t (mục 3.4): Δθ_i = θ_i^local − θ_t.
         client_deltas = [compute_delta_state_dict(state_t, s) for s in client_local_states]
 
+        # ---- THÊM 2026-12-05 (thuần đo đạc, KHÔNG đổi logic training hay
+        # tổng hợp): norm ||u_i|| của TỪNG Client (kể cả Byzantine, để đối
+        # chiếu chéo với byzantine_diagnostics["u_mal_norm"] vốn đã có sẵn
+        # TRƯỚC khi chiếu Cosine -- 2 số này phải GẦN BẰNG NHAU, vì
+        # client_deltas[byzantine_index] ở đây là delta SAU chiếu+nhiễu
+        # (train_byzantine_client trả final_state đã qua finalize_malicious_
+        # update), còn u_mal_norm là norm TRƯỚC chiếu; chiếu bảo toàn norm
+        # mục 5.5 nên 2 giá trị chỉ lệch chút do bước nhiễu Gaussian 5.6).
+        # Mục đích: so sánh ρ_Byzantine vs ρ_benign để biết liệu Krum/Multi-
+        # Krum/Trimmed Mean có thể lọc được cập nhật Byzantine chỉ nhờ norm
+        # bất thường hay không, BẤT KỂ hướng đã được chiếu Cosine -- câu hỏi
+        # user đặt ra 2026-12-05 về ảnh hưởng của max_velocity_norm=10.0 lên
+        # tính ẩn mình của tấn công.
+        client_delta_norms = [
+            torch.linalg.norm(flatten_delta_state_dict(d)).item() for d in client_deltas
+        ]
+        round_log_delta_norms = {
+            "byzantine": client_delta_norms[self.agg_cfg.byzantine_index],
+            "benign": [
+                n for i, n in enumerate(client_delta_norms) if i != self.agg_cfg.byzantine_index
+            ],
+        }
+
         aggregated_delta, agg_diag = self._run_aggregation(state_t, client_deltas)
 
         if aggregated_delta is None:
@@ -404,7 +427,13 @@ class FederatedLoRAExperiment:
             "round_accepted": round_accepted,
             "aggregation_diagnostics": agg_diag,
             "byzantine_diagnostics": byzantine_diag,
+            "client_delta_norms": round_log_delta_norms,
         }
+        print(
+            f"[phase2:{self.agg_cfg.mechanism}]   ||delta||: byzantine="
+            f"{round_log_delta_norms['byzantine']:.4f}  benign="
+            f"{[f'{n:.4f}' for n in round_log_delta_norms['benign']]}"
+        )
 
         # ---- Eval ACC (7.2) / ASR (7.3) ngay sau khi tổng hợp xong, TRƯỚC
         # khi trả round_log (mục 7.1: "báo cáo dưới dạng ... đường cong theo
