@@ -39,6 +39,7 @@ from attack.cc_malicious_lora_sgd import (
     CCMaliciousLoRASGDConfig,
     finalize_malicious_update,
     flatten_delta_state_dict,
+    move_optimizer_state_to_device,
 )
 from federated.dataset import make_dataloader
 from models.modernbert_lora import get_lora_state_dict, set_lora_state_dict
@@ -387,6 +388,7 @@ def train_byzantine_client(
         )
         if resume_shadow_optimizer_state is not None:
             shadow_optimizer.load_state_dict(resume_shadow_optimizer_state)
+            move_optimizer_state_to_device(shadow_optimizer, device)
             print(f"[byzantine {round_tag}] resume: shadow run tiếp tục từ epoch {resume_shadow_start_epoch + 1}")
         _run_local_epochs(
             model, shadow_loader, loader_poison=[], optimizer=shadow_optimizer, cfg=cfg, device=device,
@@ -404,6 +406,7 @@ def train_byzantine_client(
         set_lora_state_dict(model, resume_state_mal_partial)
         if resume_main_optimizer_state is not None:
             malicious_optimizer.load_state_dict(resume_main_optimizer_state)
+            move_optimizer_state_to_device(malicious_optimizer, device)
         print(f"[byzantine {round_tag}] resume: main malicious run tiếp tục từ epoch {resume_main_start_epoch + 1}")
     else:
         set_lora_state_dict(model, global_lora_state)  # reset lại về (A_t,B_t) trước main run

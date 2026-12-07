@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 from torch.optim import AdamW
 
-from attack.cc_malicious_lora_sgd import compute_delta_state_dict, flatten_delta_state_dict
+from attack.cc_malicious_lora_sgd import compute_delta_state_dict, flatten_delta_state_dict, move_optimizer_state_to_device
 from federated.aggregation import run_aggregator
 from federated.aggregation.base import weighted_average_state_dicts
 from federated.aggregation.tc_lora import consistency_matrix
@@ -696,6 +696,7 @@ class FederatedLoRAExperiment:
             opt_state = ckpt.get("malicious_optimizer_state")
             if opt_state is not None:
                 self.malicious_optimizer.load_state_dict(opt_state)
+                move_optimizer_state_to_device(self.malicious_optimizer, self.device)
             elif start_round > 0:
                 print(
                     f"[phase2:{self.agg_cfg.mechanism}] CẢNH BÁO: checkpoint {self.checkpoint_path} "

@@ -604,6 +604,21 @@ def finalize_malicious_update(
     return final_state, diagnostics
 
 
+def move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: str) -> None:
+    """Chuyển mọi tensor trong state nội bộ optimizer (vd v_adj của
+    MaliciousSGD) sang đúng device. BẮT BUỘC gọi ngay sau load_state_dict()
+    khi state được nạp từ checkpoint đã torch.load(..., map_location="cpu")
+    -- map_location="cpu" ép mọi tensor trong checkpoint về CPU kể cả tensor
+    nằm trong optimizer.state_dict(), còn Optimizer.load_state_dict() không
+    tự di chuyển device cho state cũ. Nếu bỏ qua bước này, optimizer.step()
+    kế tiếp sẽ cộng/trừ tensor CPU (v_adj) với tensor CUDA (gradient, param)
+    và lỗi RuntimeError "Expected all tensors to be on the same device"."""
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if isinstance(value, torch.Tensor):
+                state[key] = value.to(device)
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)  # chỉ dùng cho self-test, không phải seed của pipeline thật
 
