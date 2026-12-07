@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 from torch.optim import AdamW
@@ -151,6 +151,8 @@ class ByzantineClientConfig:
 def _run_local_epochs(
     model, loader_clean, loader_poison, optimizer, cfg: ByzantineClientConfig, device: str,
     role_tag: str = "byzantine",
+    start_epoch: int = 0,
+    on_epoch_done: Optional[Callable[[int, Dict[str, torch.Tensor], Dict], None]] = None,
 ) -> None:
     """
     Chạy E epoch tối ưu L_local = L_clean + lambda_poison * L_poison (mục
@@ -165,9 +167,35 @@ def _run_local_epochs(
     role_tag: chuỗi hiển thị trong log/tqdm (vd "round 3 | shadow" hoặc
         "round 3 | malicious") để phân biệt shadow run / main malicious run
         khi theo dõi tiến trình, KHÔNG ảnh hưởng tới kết quả huấn luyện.
+
+    start_epoch: THÊM 2026-12-06 (checkpoint chi tiết hơn trong 1 round, theo
+        yêu cầu user vì 1 round -- nhất là main malicious run, ~862 batch x 3
+        epoch trên full AG News redistributed -- có thể dài hơn 1 phiên
+        Colab 4h20p). Bỏ qua epoch 0..start_epoch-1, chạy tiếp từ epoch
+        start_epoch. CALLER (train_byzantine_client) chịu trách nhiệm đã nạp
+        lại đúng (model state, optimizer state) tương ứng với "sau khi epoch
+        start_epoch-1 xong" TRƯỚC KHI gọi hàm này với start_epoch>0 -- hàm
+        này không tự biết/không tự nạp gì cả, chỉ đơn thuần bỏ qua số epoch
+        đã liệt kê.
+
+    on_epoch_done: THÊM 2026-12-06, callback tùy chọn gọi NGAY SAU KHI mỗi
+        epoch hoàn tất (kể cả epoch cuối cùng -- caller tự quyết có checkpoint
+        epoch cuối hay không, hàm này không phân biệt), nhận
+        (epoch_vừa_xong, get_lora_state_dict(model), optimizer.state_dict()).
+        Cố ý KHÔNG tự ghi file ở đây (tách I/O khỏi vòng lặp huấn luyện nóng
+        -- federated/server.py mới biết đường dẫn checkpoint, hàm ở đây chỉ lo
+        đúng 1 việc là huấn luyện). optimizer.state_dict() là state_dict CHUẨN
+        của torch.optim.Optimizer (lưu được velocity v_adj mỗi tham số của
+        MaliciousSGD qua state["v_adj"], xem attack.cc_malicious_lora_sgd) --
+        LƯU Ý: 3 thuộc tính chẩn đoán tự thêm của MaliciousSGD
+        (last_step_velocity_norm, last_step_clipped, num_clipped_steps)
+        KHÔNG nằm trong state_dict() (không phải state PyTorch chuẩn), nên
+        num_clipped_steps sẽ bị reset về 0 sau khi resume -- KHÔNG ảnh hưởng
+        tính đúng đắn huấn luyện, chỉ mất tính liên tục của con số chẩn đoán
+        hiển thị trong log.
     """
     has_poison = len(loader_poison) > 0
-    for epoch in range(cfg.local_epochs):
+    for epoch in range(start_epoch, cfg.local_epochs):
         running_loss_clean = 0.0
         running_loss_poison = 0.0
         num_batches = 0
@@ -253,6 +281,14 @@ def _run_local_epochs(
             + (f", loss_poison trung bình = {avg_poison:.4f}" if has_poison else "")
         )
 
+        # ---- THÊM 2026-12-06: checkpoint SAU MỖI epoch (không chỉ sau cả
+        # shadow/main run), để lỡ bị ngắt quota Colab giữa chừng 1 run nhiều
+        # epoch (vd main run 3 epoch x ~45 phút/epoch) chỉ mất tối đa ~1 epoch
+        # thay vì mất NGUYÊN run đã chạy dở (trường hợp thực tế đã xảy ra:
+        # log phase2_report lần 2 bị cắt giữa epoch 2/3, batch 241/862).
+        if on_epoch_done is not None:
+            on_epoch_done(epoch, get_lora_state_dict(model), optimizer.state_dict())
+
 
 def train_byzantine_client(
     model,
@@ -267,6 +303,22 @@ def train_byzantine_client(
     shuffle_seed_shadow: int,
     device: str = "cuda",
     round_tag: str = "",
+    # ---- THÊM 2026-12-06: resume dở dang TRONG 1 round + callback checkpoint
+    # chi tiết hơn (yêu cầu user: 1 round có thể dài hơn 1 phiên Colab
+    # 4h20p -- cần lưu được tiến trình ở nhiều điểm trong round, không chỉ
+    # sau khi CẢ round xong như trước). Tất cả đều Optional/mặc định "chưa
+    # resume, không checkpoint gì thêm" để KHÔNG đổi hành vi khi không dùng
+    # (vd gọi trực tiếp từ smoke-test/script cũ).
+    resume_state_ref: Optional[Dict[str, torch.Tensor]] = None,
+    resume_shadow_start_epoch: int = 0,
+    resume_shadow_model_state: Optional[Dict[str, torch.Tensor]] = None,
+    resume_shadow_optimizer_state: Optional[Dict] = None,
+    resume_state_mal_partial: Optional[Dict[str, torch.Tensor]] = None,
+    resume_main_start_epoch: int = 0,
+    resume_main_optimizer_state: Optional[Dict] = None,
+    on_shadow_epoch_done: Optional[Callable[[int, Dict[str, torch.Tensor], Dict], None]] = None,
+    on_shadow_done: Optional[Callable[[Dict[str, torch.Tensor]], None]] = None,
+    on_main_epoch_done: Optional[Callable[[int, Dict[str, torch.Tensor], Dict], None]] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict]:
     """
     1 Client Byzantine, 1 round (mục 5.1-5.6):
@@ -288,33 +340,74 @@ def train_byzantine_client(
     delta Byzantine như MỌI Client khác (không có đường xử lý riêng ở tầng
     Server/aggregator -- đúng threat model: Server không biết Client nào
     Byzantine, mục 5.1).
+
+    ---- THÊM 2026-12-06 (checkpoint chi tiết trong round) ----
+    resume_state_ref khác None: shadow run (5.4) được bỏ qua HOÀN TOÀN, coi
+        như đã xong từ trước (round trước bị ngắt SAU khi shadow run đã
+        hoàn tất) -- dùng thẳng giá trị này làm state_ref.
+    resume_state_ref là None NHƯNG resume_shadow_start_epoch>0: shadow run bị
+        ngắt GIỮA CHỪNG (vd xong epoch 0, chưa xong epoch 1) -- nạp lại
+        resume_shadow_model_state/resume_shadow_optimizer_state rồi chạy
+        tiếp từ epoch resume_shadow_start_epoch thay vì chạy lại từ đầu.
+    resume_state_mal_partial khác None (và resume_main_start_epoch>0): main
+        run bị ngắt giữa chừng -- nạp lại state này + optimizer state tương
+        ứng vào malicious_optimizer rồi chạy tiếp từ epoch
+        resume_main_start_epoch. LƯU Ý QUAN TRỌNG: đây là lần duy nhất
+        malicious_optimizer.load_state_dict() được gọi TRONG hàm này --
+        nếu không resume (trường hợp bình thường), velocity của
+        malicious_optimizer tiếp tục y nguyên từ round trước (đúng mục 5.3),
+        KHÔNG bị đụng vào.
+    on_shadow_epoch_done/on_shadow_done/on_main_epoch_done: callback do
+        caller (federated/server.py) truyền vào để tự quyết định ghi
+        checkpoint ở đâu/khi nào -- hàm này KHÔNG tự biết đường dẫn file,
+        chỉ gọi callback đúng thời điểm.
     """
     print(f"[byzantine {round_tag}] bắt đầu: shadow run (D_clean) rồi main malicious run (D_clean+D_poison)")
 
     # ---- 1. Shadow clean reference run (5.4) ----
-    set_lora_state_dict(model, global_lora_state)
-    model.to(device)
-    model.train()
+    if resume_state_ref is not None:
+        state_ref = resume_state_ref
+        print(f"[byzantine {round_tag}] resume: đã có sẵn state_ref (shadow run xong từ trước) -> bỏ qua shadow run")
+    else:
+        set_lora_state_dict(
+            model, resume_shadow_model_state if resume_shadow_model_state is not None else global_lora_state
+        )
+        model.to(device)
+        model.train()
 
-    shadow_loader = make_dataloader(
-        df_clean, tokenizer, batch_size=cfg.batch_size, shuffle=True,
-        seed=shuffle_seed_shadow, max_length=cfg.max_length,
-    )
-    shadow_optimizer = MaliciousSGD(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=cfg.lr_malicious, beta=cfg.beta, gamma=cfg.gamma,
-        r_min=cfg.r_min, r_max=cfg.r_max, eps_v=cfg.eps_v,
-        max_velocity_norm=cfg.max_velocity_norm,
-    )
-    _run_local_epochs(
-        model, shadow_loader, loader_poison=[], optimizer=shadow_optimizer, cfg=cfg, device=device,
-        role_tag=f"byzantine {round_tag} | shadow",
-    )
-    state_ref = get_lora_state_dict(model)
-    print(f"[byzantine {round_tag}] shadow run xong -> có state_ref")
+        shadow_loader = make_dataloader(
+            df_clean, tokenizer, batch_size=cfg.batch_size, shuffle=True,
+            seed=shuffle_seed_shadow, max_length=cfg.max_length,
+        )
+        shadow_optimizer = MaliciousSGD(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=cfg.lr_malicious, beta=cfg.beta, gamma=cfg.gamma,
+            r_min=cfg.r_min, r_max=cfg.r_max, eps_v=cfg.eps_v,
+            max_velocity_norm=cfg.max_velocity_norm,
+        )
+        if resume_shadow_optimizer_state is not None:
+            shadow_optimizer.load_state_dict(resume_shadow_optimizer_state)
+            print(f"[byzantine {round_tag}] resume: shadow run tiếp tục từ epoch {resume_shadow_start_epoch + 1}")
+        _run_local_epochs(
+            model, shadow_loader, loader_poison=[], optimizer=shadow_optimizer, cfg=cfg, device=device,
+            role_tag=f"byzantine {round_tag} | shadow",
+            start_epoch=resume_shadow_start_epoch,
+            on_epoch_done=on_shadow_epoch_done,
+        )
+        state_ref = get_lora_state_dict(model)
+        print(f"[byzantine {round_tag}] shadow run xong -> có state_ref")
+        if on_shadow_done is not None:
+            on_shadow_done(state_ref)
 
     # ---- 2. Main malicious run (5.2+5.3), optimizer state liên tục qua round ----
-    set_lora_state_dict(model, global_lora_state)  # reset lại về (A_t,B_t) trước main run
+    if resume_main_start_epoch > 0 and resume_state_mal_partial is not None:
+        set_lora_state_dict(model, resume_state_mal_partial)
+        if resume_main_optimizer_state is not None:
+            malicious_optimizer.load_state_dict(resume_main_optimizer_state)
+        print(f"[byzantine {round_tag}] resume: main malicious run tiếp tục từ epoch {resume_main_start_epoch + 1}")
+    else:
+        set_lora_state_dict(model, global_lora_state)  # reset lại về (A_t,B_t) trước main run
+    model.to(device)
     model.train()
 
     clean_loader = make_dataloader(
@@ -332,6 +425,8 @@ def train_byzantine_client(
     _run_local_epochs(
         model, clean_loader, poison_loader, malicious_optimizer, cfg, device,
         role_tag=f"byzantine {round_tag} | malicious",
+        start_epoch=resume_main_start_epoch,
+        on_epoch_done=on_main_epoch_done,
     )
     state_mal = get_lora_state_dict(model)
     print(f"[byzantine {round_tag}] main malicious run xong -> có state_mal, áp dụng cosine projection + Gaussian...")

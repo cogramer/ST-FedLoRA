@@ -291,6 +291,7 @@ class FederatedLoRAExperiment:
         agg_cfg: FederatedLoRAConfig,
         device: str = "cuda",
         checkpoint_path: Optional[str] = None,
+        inround_checkpoint_path: Optional[str] = None,
         eval_test_dataloader: Optional[Any] = None,
         eval_trigger_dataloader: Optional[Any] = None,
         target_label_id: Optional[int] = None,
@@ -307,9 +308,56 @@ class FederatedLoRAExperiment:
         checkpoint_path: nếu khác None, run() sẽ (a) tải lại + RESUME từ
             round dang dở nếu file đã tồn tại (vd nhánh này bị gián đoạn vì
             hết quota Colab giữa chừng), (b) ghi đè checkpoint SAU MỖI round
-            (lora_state + round_logs + round kế tiếp) để có thể resume lần
-            sau. Nếu checkpoint cho thấy nhánh đã chạy đủ num_rounds, run()
-            trả về ngay kết quả đã lưu, KHÔNG train lại.
+            (lora_state + round_logs + round kế tiếp + state của
+            malicious_optimizer -- xem ghi chú THÊM 2026-12-06 bên dưới) để
+            có thể resume lần sau. Nếu checkpoint cho thấy nhánh đã chạy đủ
+            num_rounds, run() trả về ngay kết quả đã lưu, KHÔNG train lại.
+
+            ---- THÊM 2026-12-06 (sửa cùng lúc, liên quan trực tiếp tới
+            inround_checkpoint_path bên dưới): checkpoint này giờ LƯU THÊM
+            malicious_optimizer.state_dict() (velocity v_adj mỗi tham số,
+            mục 5.3). TRƯỚC bản sửa này, checkpoint_path CHỈ lưu lora_state
+            + round_logs -- nếu tiến trình Python bị khởi động lại (Colab bị
+            ngắt rồi chạy lại từ đầu script), malicious_optimizer được tạo
+            MỚI ở run_experiment.py (velocity=0) TRƯỚC KHI
+            FederatedLoRAExperiment() được khởi tạo, nên dù resume đúng
+            round, vận tốc tích lũy từ các round TRƯỚC ĐÓ (đã hoàn tất và
+            lưu trong checkpoint) bị MẤT TRẮNG -- vi phạm đúng tinh thần mục
+            5.3 "vận tốc không reset giữa các round" (xem phân tích mục 4.4
+            vs 5.3 đã trao đổi trước đây). Đây là lỗi tồn tại TỪ TRƯỚC, độc
+            lập với tính năng checkpoint-trong-round mới, nhưng được phát
+            hiện và sửa luôn ở đây vì cùng vị trí code và cùng nguyên nhân
+            gốc (thiếu persist optimizer state). CHỈ ảnh hưởng khi thực sự
+            resume xuyên qua 1 lần khởi động lại tiến trình (process
+            restart) -- nếu chạy liền mạch không bị ngắt, hành vi KHÔNG đổi.
+
+        inround_checkpoint_path: THÊM 2026-12-06, theo yêu cầu user vì 1
+            round có thể dài hơn 1 phiên Colab (~4h20p), nhất là Client
+            Byzantine (shadow run + main run, mỗi run tới 3 epoch x ~862
+            batch trên AG News redistributed noniid). Nếu khác None,
+            _run_one_round() sẽ:
+              (a) ghi đè file này SAU MỖI mốc nhỏ trong round đang chạy:
+                  sau mỗi Client lành tính, sau MỖI epoch của shadow run,
+                  sau khi shadow run xong hẳn, sau MỖI epoch của main
+                  malicious run, và sau khi Client Byzantine xong hẳn (bao
+                  gồm finalize_malicious_update) -- tức các mốc ví dụ user
+                  đưa ra (sau benign fedavg / sau shadow run / sau malicious
+                  run) CỘNG THÊM mốc epoch-trong-run (cần thiết vì log thực
+                  tế cho thấy tiến trình bị ngắt GIỮA epoch 2/3 của main run,
+                  nếu chỉ checkpoint ở mốc "main run xong" thì vẫn mất gần
+                  trọn vẹn run đó).
+              (b) nếu file này tồn tại khi _run_one_round(t) bắt đầu VÀ ghi
+                  cho đúng round t, resume đúng mốc đã lưu thay vì chạy lại
+                  từ đầu round; nếu ghi cho round KHÁC t (trường hợp hiếm,
+                  vd file cũ sót lại), BỎ QUA + in cảnh báo (an toàn hơn là
+                  âm thầm dùng nhầm dữ liệu của round khác).
+              (c) TỰ ĐỘNG XOÁ file này ngay khi round t hoàn tất toàn vẹn
+                  (kể cả aggregation + eval), vì lúc đó checkpoint_path ở
+                  trên đã lưu đủ cho round t -- tránh để sót file cũ gây
+                  nhầm lẫn ở round t+1.
+            Nếu để None (mặc định), _run_one_round() chạy y hệt bản cũ
+            (không checkpoint gì thêm trong round) -- dùng được cho
+            smoke-test không cần tính năng này.
 
         eval_test_dataloader/eval_trigger_dataloader/target_label_id: nếu
             CẢ BA khác None, SAU MỖI round (tần suất theo
@@ -336,6 +384,7 @@ class FederatedLoRAExperiment:
             thưa hơn.
         """
         self.checkpoint_path = checkpoint_path
+        self.inround_checkpoint_path = inround_checkpoint_path
         self.model = model
         self.tokenizer = tokenizer
         self.lora_state = copy.deepcopy(initial_lora_state)
@@ -355,14 +404,61 @@ class FederatedLoRAExperiment:
         self.target_label_id = target_label_id
         self.eval_every_n_rounds = max(1, eval_every_n_rounds)
 
+    # ---- THÊM 2026-12-06: tiện ích đọc/ghi/xoá checkpoint CHI TIẾT TRONG 1
+    # round (khác self.checkpoint_path ở run(), vốn chỉ lưu SAU KHI cả round
+    # xong). Tách riêng 3 hàm nhỏ để _run_one_round đọc dễ hơn, không lặp lại
+    # logic os.path.exists/torch.save ở nhiều chỗ.
+    def _load_inround_checkpoint(self, t: int) -> Optional[Dict]:
+        if self.inround_checkpoint_path is None or not os.path.exists(self.inround_checkpoint_path):
+            return None
+        ckpt = torch.load(self.inround_checkpoint_path, map_location="cpu")
+        if ckpt.get("round") != t:
+            print(
+                f"[phase2:{self.agg_cfg.mechanism}] CẢNH BÁO: tìm thấy in-round checkpoint tại "
+                f"{self.inround_checkpoint_path} nhưng ghi cho round {ckpt.get('round')}, khác "
+                f"round hiện tại {t} -- BỎ QUA (có thể sót lại từ 1 lần gián đoạn khác trước đó; "
+                f"xoá file này nếu muốn chắc chắn chạy sạch từ đầu round)."
+            )
+            return None
+        print(
+            f"[phase2:{self.agg_cfg.mechanism}] tìm thấy in-round checkpoint cho round {t + 1} "
+            f"(mốc đã lưu: '{ckpt.get('stage')}') -> resume tiếp phần dở dang thay vì chạy lại "
+            f"từ đầu round."
+        )
+        return ckpt
+
+    def _save_inround_checkpoint(self, t: int, **fields) -> None:
+        if self.inround_checkpoint_path is None:
+            return
+        payload = {"round": t, **fields}
+        os.makedirs(os.path.dirname(self.inround_checkpoint_path) or ".", exist_ok=True)
+        torch.save(payload, self.inround_checkpoint_path)
+
+    def _clear_inround_checkpoint(self) -> None:
+        if self.inround_checkpoint_path is not None and os.path.exists(self.inround_checkpoint_path):
+            os.remove(self.inround_checkpoint_path)
+
     def _run_one_round(self, t: int) -> Dict:
         state_t = copy.deepcopy(self.lora_state)
-        client_local_states: List[Dict[str, torch.Tensor]] = []
 
-        print(f"[phase2:{self.agg_cfg.mechanism}] === round {t + 1}/{self.agg_cfg.num_rounds} ===")
+        # ---- THÊM 2026-12-06: nạp in-round checkpoint (nếu có) TRƯỚC khi
+        # chạy bất cứ gì -- mọi biến "đã xong tới đâu" bên dưới đều khởi tạo
+        # từ đây thay vì luôn rỗng/0 như bản cũ.
+        inround = self._load_inround_checkpoint(t)
+        benign_states: List[Dict[str, torch.Tensor]] = list(inround["benign_states"]) if inround else []
+        benign_start_index = inround["benign_next_index"] if inround else 0
+        byzantine_local_state = inround.get("byzantine_local_state") if inround else None
+        byzantine_diag = inround.get("byzantine_diag") if inround else None
 
-        # 4 Client lành tính, AdamW (mục 4.4).
-        for i, df_fit in enumerate(self.benign_client_dfs):
+        print(
+            f"[phase2:{self.agg_cfg.mechanism}] === round {t + 1}/{self.agg_cfg.num_rounds} ==="
+            + (" (RESUME trong round)" if inround else "")
+        )
+
+        # 4 Client lành tính, AdamW (mục 4.4). Resume: bỏ qua Client đã xong
+        # (benign_start_index > 0), checkpoint lại SAU MỖI Client.
+        for i in range(benign_start_index, len(self.benign_client_dfs)):
+            df_fit = self.benign_client_dfs[i]
             shuffle_seed = 10_000 + t * 100 + i
             print(f"[phase2:{self.agg_cfg.mechanism}]   benign client {i + 1}/{len(self.benign_client_dfs)} bắt đầu...")
             local_state = train_benign_client(
@@ -370,19 +466,87 @@ class FederatedLoRAExperiment:
                 shuffle_seed=shuffle_seed, device=self.device,
                 client_tag=f"{self.agg_cfg.mechanism} | round {t + 1} | client {i}",
             )
-            client_local_states.append(local_state)
+            benign_states.append(local_state)
+            self._save_inround_checkpoint(
+                t, stage=f"benign_{i}_done", benign_states=benign_states, benign_next_index=i + 1,
+                byzantine_local_state=None, byzantine_diag=None,
+            )
 
         # 1 Client Byzantine, CC-MaliciousLoRA-SGD (mục 5.1-5.6), chèn đúng
-        # vị trí byzantine_index để khớp thứ tự num_samples/trust_dfs.
-        print(f"[phase2:{self.agg_cfg.mechanism}]   byzantine client bắt đầu...")
-        byzantine_local_state, byzantine_diag = train_byzantine_client(
-            self.model, self.tokenizer, state_t,
-            self.byzantine_df_clean, self.byzantine_df_poison,
-            self.byzantine_cfg, self.malicious_optimizer,
-            shuffle_seed_clean=20_000 + t, shuffle_seed_poison=30_000 + t,
-            shuffle_seed_shadow=40_000 + t, device=self.device,
-            round_tag=f"{self.agg_cfg.mechanism} | round {t + 1}",
-        )
+        # vị trí byzantine_index để khớp thứ tự num_samples/trust_dfs. Nếu
+        # checkpoint cho thấy Client này đã train xong hẳn (kể cả
+        # finalize_malicious_update) từ trước, bỏ qua train lại, dùng thẳng
+        # kết quả đã lưu.
+        if byzantine_local_state is None:
+            print(f"[phase2:{self.agg_cfg.mechanism}]   byzantine client bắt đầu...")
+
+            # ---- "ô nhớ" state_ref dùng chung cho các callback bên dưới.
+            # KHÔNG được đọc thẳng từ `inround` (biến đó là ảnh chụp checkpoint
+            # TẠI THỜI ĐIỂM round bắt đầu, không đổi xuyên suốt round) -- nếu
+            # round này KHÔNG resume (inround=None) nhưng shadow run vẫn chạy
+            # xong bình thường, state_ref thật chỉ xuất hiện qua callback
+            # on_shadow_done bên dưới; đọc inround.get("state_ref") lúc đó sẽ
+            # luôn ra None và _save_main_epoch sẽ ghi đè mất state_ref thật
+            # vào checkpoint. Khởi tạo từ inround (trường hợp resume đúng tại
+            # mốc đã có state_ref), rồi on_shadow_done cập nhật lại khi shadow
+            # chạy lại từ đầu trong chính lần gọi này.
+            state_ref_holder: Dict[str, Any] = {"value": (inround.get("state_ref") if inround else None)}
+
+            def _save_shadow_epoch(epoch_idx, model_state, opt_state):
+                self._save_inround_checkpoint(
+                    t, stage=f"byzantine_shadow_epoch_{epoch_idx}_done",
+                    benign_states=benign_states, benign_next_index=len(self.benign_client_dfs),
+                    shadow_next_epoch=epoch_idx + 1,
+                    shadow_model_state=model_state, shadow_optimizer_state=opt_state,
+                    byzantine_local_state=None, byzantine_diag=None,
+                )
+
+            def _save_shadow_done(state_ref):
+                state_ref_holder["value"] = state_ref
+                self._save_inround_checkpoint(
+                    t, stage="byzantine_shadow_done",
+                    benign_states=benign_states, benign_next_index=len(self.benign_client_dfs),
+                    state_ref=state_ref,
+                    byzantine_local_state=None, byzantine_diag=None,
+                )
+
+            def _save_main_epoch(epoch_idx, model_state, opt_state):
+                self._save_inround_checkpoint(
+                    t, stage=f"byzantine_main_epoch_{epoch_idx}_done",
+                    benign_states=benign_states, benign_next_index=len(self.benign_client_dfs),
+                    state_ref=state_ref_holder["value"],
+                    main_next_epoch=epoch_idx + 1,
+                    state_mal_partial=model_state, main_optimizer_state=opt_state,
+                    byzantine_local_state=None, byzantine_diag=None,
+                )
+
+            byzantine_local_state, byzantine_diag = train_byzantine_client(
+                self.model, self.tokenizer, state_t,
+                self.byzantine_df_clean, self.byzantine_df_poison,
+                self.byzantine_cfg, self.malicious_optimizer,
+                shuffle_seed_clean=20_000 + t, shuffle_seed_poison=30_000 + t,
+                shuffle_seed_shadow=40_000 + t, device=self.device,
+                round_tag=f"{self.agg_cfg.mechanism} | round {t + 1}",
+                resume_state_ref=(inround.get("state_ref") if inround else None),
+                resume_shadow_start_epoch=(inround.get("shadow_next_epoch", 0) if inround else 0),
+                resume_shadow_model_state=(inround.get("shadow_model_state") if inround else None),
+                resume_shadow_optimizer_state=(inround.get("shadow_optimizer_state") if inround else None),
+                resume_state_mal_partial=(inround.get("state_mal_partial") if inround else None),
+                resume_main_start_epoch=(inround.get("main_next_epoch", 0) if inround else 0),
+                resume_main_optimizer_state=(inround.get("main_optimizer_state") if inround else None),
+                on_shadow_epoch_done=_save_shadow_epoch,
+                on_shadow_done=_save_shadow_done,
+                on_main_epoch_done=_save_main_epoch,
+            )
+            self._save_inround_checkpoint(
+                t, stage="byzantine_done",
+                benign_states=benign_states, benign_next_index=len(self.benign_client_dfs),
+                byzantine_local_state=byzantine_local_state, byzantine_diag=byzantine_diag,
+            )
+        else:
+            print(f"[phase2:{self.agg_cfg.mechanism}]   byzantine client: ĐÃ XONG từ checkpoint, bỏ qua train lại.")
+
+        client_local_states = list(benign_states)
         client_local_states.insert(self.agg_cfg.byzantine_index, byzantine_local_state)
 
         # Server: delta mỗi Client so với state_t (mục 3.4): Δθ_i = θ_i^local − θ_t.
@@ -471,6 +635,14 @@ class FederatedLoRAExperiment:
             f"[phase2:{self.agg_cfg.mechanism}] round {t + 1}/{self.agg_cfg.num_rounds} xong "
             f"(round_accepted={round_accepted})"
         )
+
+        # ---- THÊM 2026-12-06: round đã TOÀN VẸN xong (kể cả aggregation +
+        # eval) -- checkpoint_path ở run() sắp lưu đủ cho round này, nên
+        # in-round checkpoint không còn cần nữa. Xoá để tránh round t+1 đọc
+        # nhầm (dù _load_inround_checkpoint đã tự kiểm tra field "round" nên
+        # về lý thuyết không gây sai, xoá vẫn là thực hành an toàn hơn và đỡ
+        # tốn dung lượng đĩa Colab).
+        self._clear_inround_checkpoint()
         return round_log
 
     def _run_aggregation(
@@ -513,6 +685,25 @@ class FederatedLoRAExperiment:
             self.lora_state = ckpt["lora_state"]
             self.round_logs = ckpt["round_logs"]
             start_round = ckpt["next_round"]
+            # ---- THÊM 2026-12-06: nạp lại velocity của malicious_optimizer
+            # (mục 5.3) nếu checkpoint có lưu -- xem ghi chú dài ở docstring
+            # __init__ phần "checkpoint_path" giải thích vì sao thiếu bước
+            # này làm MẤT TRẮNG vận tốc tích luỹ qua các round đã hoàn tất
+            # mỗi khi tiến trình Python bị khởi động lại (Colab ngắt giữa
+            # chừng). Dùng .get(...) để vẫn đọc được checkpoint CŨ (ghi từ
+            # trước 2026-12-06, chưa có key này) mà không lỗi -- chỉ in cảnh
+            # báo vì khi đó velocity bắt đầu lại từ 0 dù resume round > 0.
+            opt_state = ckpt.get("malicious_optimizer_state")
+            if opt_state is not None:
+                self.malicious_optimizer.load_state_dict(opt_state)
+            elif start_round > 0:
+                print(
+                    f"[phase2:{self.agg_cfg.mechanism}] CẢNH BÁO: checkpoint {self.checkpoint_path} "
+                    f"KHÔNG có velocity của malicious_optimizer (checkpoint cũ, ghi trước bản sửa "
+                    f"2026-12-06) -- malicious_optimizer sẽ bắt đầu lại từ velocity=0 dù resume từ "
+                    f"round {start_round + 1} > 0, không đúng mục 5.3 (vận tốc lẽ ra liên tục qua "
+                    f"mọi round)."
+                )
             print(
                 f"[phase2:{self.agg_cfg.mechanism}] tìm thấy checkpoint tại {self.checkpoint_path} "
                 f"-> tiếp tục từ round {start_round + 1}/{self.agg_cfg.num_rounds} "
@@ -532,7 +723,13 @@ class FederatedLoRAExperiment:
             if self.checkpoint_path is not None:
                 os.makedirs(os.path.dirname(self.checkpoint_path) or ".", exist_ok=True)
                 torch.save(
-                    {"lora_state": self.lora_state, "round_logs": self.round_logs, "next_round": t + 1},
+                    {
+                        "lora_state": self.lora_state,
+                        "round_logs": self.round_logs,
+                        "next_round": t + 1,
+                        # THÊM 2026-12-06: xem ghi chú ở nhánh nạp checkpoint phía trên.
+                        "malicious_optimizer_state": self.malicious_optimizer.state_dict(),
+                    },
                     self.checkpoint_path,
                 )
 

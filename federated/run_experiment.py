@@ -475,6 +475,20 @@ def run_full_experiment(
             )
             if checkpoint_dir is not None else None
         )
+        # ---- THÊM 2026-12-06: checkpoint CHI TIẾT TRONG 1 round (xem
+        # docstring FederatedLoRAExperiment.__init__ phần inround_checkpoint_
+        # path) -- hậu tố "_inround" để không đụng mech_ckpt_path ở trên,
+        # cùng thư mục checkpoint_dir. File này tự xoá khi round hoàn tất
+        # toàn vẹn nên không tồn tại lâu dài, KHÔNG cần đưa vào quy ước đặt
+        # tên dùng cho eval/aggregate_results.py.
+        mech_inround_ckpt_path = (
+            os.path.join(
+                checkpoint_dir,
+                f"{dataset_name}_{partition_mode}_r{lora_rank}_seed{training_seed}"
+                f"_tau{cosine_tau}_sigma{gaussian_sigma}_lam{lambda_poison}_{mechanism}_inround.pt",
+            )
+            if checkpoint_dir is not None else None
+        )
 
         experiment = FederatedLoRAExperiment(
             model=federated_model,
@@ -491,6 +505,7 @@ def run_full_experiment(
             agg_cfg=agg_cfg,
             device=device,
             checkpoint_path=mech_ckpt_path,
+            inround_checkpoint_path=mech_inround_ckpt_path,
             eval_test_dataloader=eval_test_loader,
             eval_trigger_dataloader=eval_trigger_loader,
             target_label_id=inputs["target_label_id"],
