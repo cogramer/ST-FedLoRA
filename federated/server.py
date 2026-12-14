@@ -618,6 +618,7 @@ class FederatedLoRAExperiment:
             )
         )
         if should_eval:
+            self.model.to(self.device) 
             set_lora_state_dict(self.model, self.lora_state)
             eval_metrics = evaluate_acc_and_asr(
                 self.model, self.eval_test_dataloader, self.eval_trigger_dataloader,
@@ -679,6 +680,7 @@ class FederatedLoRAExperiment:
         return run_aggregator(mechanism, client_deltas, **kwargs)
 
     def run(self) -> Tuple[Dict[str, torch.Tensor], List[Dict]]:
+        self.model.to(self.device)
         start_round = 0
         if self.checkpoint_path is not None and os.path.exists(self.checkpoint_path):
             ckpt = torch.load(self.checkpoint_path, map_location="cpu")

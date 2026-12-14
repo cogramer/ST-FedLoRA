@@ -115,6 +115,7 @@ def predict_labels(
     """
     import torch
 
+    model.to(device)
     model.eval()
     all_preds = []
     all_labels = []
