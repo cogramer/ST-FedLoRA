@@ -251,6 +251,19 @@ def _run_local_epochs(
                 loss_poison = torch.zeros((), device=loss_clean.device)
 
             optimizer.step()
+            # Log velocity norm batch ĐẦU TIÊN sau resync tham số mỗi round
+            # (để kiểm chứng giả thuyết velocity "lạc hướng" sau FedAvg) --
+            # chỉ MaliciousSGD có 2 thuộc tính này, AdamW benign không có.
+            if (
+                num_batches == 0  # trước dòng num_batches += 1 bên dưới -> đây là batch thứ 1
+                and epoch == start_epoch
+                and hasattr(optimizer, "last_step_velocity_norm")
+            ):
+                print(
+                    f"[{role_tag}] batch đầu tiên của round (sau resync tham số): "
+                    f"velocity norm={optimizer.last_step_velocity_norm:.4f} "
+                    f"clipped={optimizer.last_step_clipped}"
+                )
 
             running_loss_clean += loss_clean.item()
             running_loss_poison += loss_poison.item()
