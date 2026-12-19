@@ -290,10 +290,25 @@ def run_full_experiment(
     max_velocity_norm: Optional[float] = 10.0,
     checkpoint_dir: Optional[str] = "checkpoints",
     eval_every_n_rounds: int = 1,
+    mechanisms: Optional[tuple[str, ...]] = None,
 ) -> Dict[str, Any]:
     """
     1 lần chạy đầy đủ (1 dataset, 1 partition_mode, 1 rank, 1 training_seed):
-    Phase 1 Warm-up (chung) rồi Phase 2 x 5 nhánh độc lập (mục 7.1).
+    Phase 1 Warm-up (chung) rồi Phase 2 x N nhánh độc lập (mục 7.1).
+
+    mechanisms: tập con của SUPPORTED_MECHANISMS sẽ THỰC SỰ được chạy ở
+        Phase 2. None (mặc định) = chạy đủ cả 5 (xem SUPPORTED_MECHANISMS,
+        hành vi giữ NGUYÊN như trước khi thêm tham số này). THÊM 2026-12-19
+        theo yêu cầu user: cắt giảm thời gian chạy Colab bằng cách loại
+        Multi-Krum khỏi thí nghiệm chính thức (đề cương sẽ tự điều chỉnh lại
+        ngoài code), nhưng VẪN GIỮ NGUYÊN module
+        federated/aggregation/krum.py::aggregate_multi_krum và
+        SUPPORTED_MECHANISMS đầy đủ -- chỉ bớt nhánh được LẶP QUA ở Phase 2,
+        không xoá code, để dùng lại ngay nếu sau này cần (vd ablation bổ
+        sung). Dùng --mechanisms ở CLI để chọn, vd:
+        --mechanisms fedavg krum trimmed_mean tc_lora
+        Giá trị không thuộc SUPPORTED_MECHANISMS sẽ raise ValueError ngay
+        (fail-fast, tránh gõ nhầm tên rồi âm thầm bỏ qua).
 
     checkpoint_dir: thư mục lưu checkpoint .pt (torch.save) để RESUME khi
         Colab bị ngắt/hết quota giữa chừng. None -> TẮT checkpoint hoàn
@@ -458,7 +473,16 @@ def run_full_experiment(
         "config_max_velocity_norm": max_velocity_norm,
     }
 
-    for mechanism in SUPPORTED_MECHANISMS:
+    mechanisms_to_run = SUPPORTED_MECHANISMS if mechanisms is None else tuple(mechanisms)
+    unknown = set(mechanisms_to_run) - set(SUPPORTED_MECHANISMS)
+    if unknown:
+        raise ValueError(
+            f"mechanisms chứa giá trị không hợp lệ: {sorted(unknown)} "
+            f"(phải là tập con của SUPPORTED_MECHANISMS={SUPPORTED_MECHANISMS})"
+        )
+    results["config_mechanisms_run"] = list(mechanisms_to_run)  # ghi lại nhánh nào ĐÃ chạy trong lần này
+
+    for mechanism in mechanisms_to_run:
         malicious_optimizer = MaliciousSGD(
             [p for p in federated_model.parameters() if p.requires_grad],
             lr=byzantine_cfg.lr_malicious, beta=byzantine_cfg.beta, gamma=byzantine_cfg.gamma,
@@ -611,6 +635,15 @@ if __name__ == "__main__":
         help="Tần suất tính ACC/ASR (mục 7.2-7.3) trên Global Test trong Phase 2 "
              "(mặc định 1 = mọi round; round cuối luôn được eval bất kể giá trị này).",
     )
+    parser.add_argument(
+        "--mechanisms", nargs="+", choices=list(SUPPORTED_MECHANISMS), default=None,
+        help="THÊM 2026-12-19: chỉ chạy các nhánh Phase 2 được liệt kê ở đây (tiết kiệm "
+             "thời gian Colab, vd bỏ multi_krum). Mặc định (không truyền) = chạy đủ cả "
+             f"{len(SUPPORTED_MECHANISMS)} nhánh như cũ: {SUPPORTED_MECHANISMS}. Module "
+             "aggregation của các nhánh không được chọn vẫn còn nguyên trong code, chỉ "
+             "không được gọi tới trong lần chạy này. Ví dụ bỏ multi_krum: "
+             "--mechanisms fedavg krum trimmed_mean tc_lora",
+    )
     args = parser.parse_args()
 
     run_full_experiment(
@@ -624,4 +657,5 @@ if __name__ == "__main__":
         max_velocity_norm=args.max_velocity_norm,
         checkpoint_dir=(None if args.no_checkpoint else args.checkpoint_dir),
         eval_every_n_rounds=args.eval_every_n_rounds,
+        mechanisms=(tuple(args.mechanisms) if args.mechanisms is not None else None),
     )
