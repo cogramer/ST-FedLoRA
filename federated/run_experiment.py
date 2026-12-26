@@ -291,6 +291,9 @@ def run_full_experiment(
     checkpoint_dir: Optional[str] = "checkpoints",
     eval_every_n_rounds: int = 1,
     mechanisms: Optional[tuple[str, ...]] = None,
+    reset_velocity_each_round: bool = False,
+    r_min: float = 1.0,
+    r_max: float = 5.0,
 ) -> Dict[str, Any]:
     """
     1 lần chạy đầy đủ (1 dataset, 1 partition_mode, 1 rank, 1 training_seed):
@@ -309,6 +312,25 @@ def run_full_experiment(
         --mechanisms fedavg krum trimmed_mean tc_lora
         Giá trị không thuộc SUPPORTED_MECHANISMS sẽ raise ValueError ngay
         (fail-fast, tránh gõ nhầm tên rồi âm thầm bỏ qua).
+
+    reset_velocity_each_round, r_min, r_max: THÊM 2026-12-25, KHÔNG đổi mặc
+        định (False, 1.0, 5.0 -- đúng Table 7 Fu et al./bảng mục 8) nên
+        KHÔNG ảnh hưởng luồng code hiện tại (lần chạy 1 và 2). Dùng cho 2
+        ablation độc lập so sánh cách giải quyết vấn đề vận tốc bùng nổ
+        (xem phát hiện 2026-12-25 về lệch công thức Algorithm 1 gốc vs code
+        gốc Fu et al. -- biến vấn đề này thành MỤC TIÊU NGHIÊN CỨU qua 2
+        lần chạy dưới đây thay vì rollback):
+          - Lần chạy 3: reset_velocity_each_round=True (r_min/r_max giữ mặc
+            định) -- reset vận tốc malicious_optimizer về 0 tại điểm resync
+            mỗi round (xem ByzantineClientConfig.reset_velocity_each_round,
+            federated/client.py::train_byzantine_client).
+          - Lần chạy 4: r_min<1.0 và/hoặc r_max thấp hơn 5.0 (mặc định,
+            reset_velocity_each_round=False) -- nới lỏng floor/ceiling của
+            r_s (mục 5.3) để cho phép v_adj co lại, không chỉ tăng/giữ
+            nguyên.
+        Cả 2 lần chạy đều có thể kết hợp max_velocity_norm=None (đã hỗ trợ
+        sẵn qua CLI --max_velocity_norm none) để cô lập riêng hiệu quả ổn
+        định của TỪNG cơ chế (không bị global norm clipping che bớt).
 
     checkpoint_dir: thư mục lưu checkpoint .pt (torch.save) để RESUME khi
         Colab bị ngắt/hết quota giữa chừng. None -> TẮT checkpoint hoàn
@@ -437,6 +459,9 @@ def run_full_experiment(
     byzantine_cfg = ByzantineClientConfig(
         lambda_poison=lambda_poison,
         max_velocity_norm=max_velocity_norm,
+        reset_velocity_each_round=reset_velocity_each_round,
+        r_min=r_min,
+        r_max=r_max,
         finalize_cfg=CCMaliciousLoRASGDConfig(
             cosine=CosineProjectionConfig(tau=cosine_tau),
             lambda_poison=lambda_poison,
@@ -471,6 +496,11 @@ def run_full_experiment(
         # clip nào đã dùng khi đọc lại JSON sau này (THÊM 2026-12-03, sửa
         # NaN, xem docstring attack.cc_malicious_lora_sgd.MaliciousSGD).
         "config_max_velocity_norm": max_velocity_norm,
+        # THÊM 2026-12-25, cùng lý do/quy ước với config_max_velocity_norm ở
+        # trên (không đưa vào tên file để không phá parse_results_filename).
+        "config_reset_velocity_each_round": reset_velocity_each_round,
+        "config_r_min": r_min,
+        "config_r_max": r_max,
     }
 
     mechanisms_to_run = SUPPORTED_MECHANISMS if mechanisms is None else tuple(mechanisms)
@@ -644,6 +674,26 @@ if __name__ == "__main__":
              "không được gọi tới trong lần chạy này. Ví dụ bỏ multi_krum: "
              "--mechanisms fedavg krum trimmed_mean tc_lora",
     )
+    parser.add_argument(
+        "--reset_velocity_each_round", action="store_true",
+        help="THÊM 2026-12-25 (ablation lần chạy 3): reset vận tốc malicious_optimizer "
+             "về 0 tại điểm resync (A_t,B_t) đầu main malicious run MỖI round, thay vì duy "
+             "trì xuyên suốt như mặc định (mục 5.3). Mặc định KHÔNG truyền cờ này = giữ "
+             "nguyên hành vi hiện tại (không reset).",
+    )
+    parser.add_argument(
+        "--r_min", type=float, default=1.0,
+        help="THÊM 2026-12-25 (ablation lần chạy 4): sàn của r_s (mục 5.3, mặc định 1.0 "
+             "đúng Table 7 Fu et al./bảng mục 8). Truyền <1.0 để cho phép v_adj co lại, "
+             "không chỉ tăng/giữ nguyên -- xem phát hiện 2026-12-25 về lệch công thức "
+             "Algorithm 1 gốc vs code gốc Fu et al.",
+    )
+    parser.add_argument(
+        "--r_max", type=float, default=5.0,
+        help="THÊM 2026-12-25 (ablation lần chạy 4): trần của r_s (mục 5.3, mặc định 5.0 "
+             "đúng Table 7 Fu et al./bảng mục 8). Truyền giá trị thấp hơn để hạ tốc độ tăng "
+             "trưởng tối đa mỗi bước local.",
+    )
     args = parser.parse_args()
 
     run_full_experiment(
@@ -658,4 +708,7 @@ if __name__ == "__main__":
         checkpoint_dir=(None if args.no_checkpoint else args.checkpoint_dir),
         eval_every_n_rounds=args.eval_every_n_rounds,
         mechanisms=(tuple(args.mechanisms) if args.mechanisms is not None else None),
+        reset_velocity_each_round=args.reset_velocity_each_round,
+        r_min=args.r_min,
+        r_max=args.r_max,
     )
