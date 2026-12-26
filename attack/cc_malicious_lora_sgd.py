@@ -198,6 +198,11 @@ class MaliciousSGD(torch.optim.Optimizer):
         self.last_step_velocity_norm: Optional[float] = None  # ||v_adj|| TRƯỚC khi clip
         self.last_step_clipped: bool = False
         self.num_clipped_steps: int = 0  # cộng dồn xuyên suốt đời optimizer (nhiều round)
+        # ---- THÊM 2026-12-25: diagnostics cho NaN/Inf guard (xem step()).
+        # KHÔNG ảnh hưởng logic tối ưu, chỉ để log/theo dõi -- giống hệt
+        # last_step_clipped/num_clipped_steps ở trên.
+        self.last_step_nan_guard_triggered: bool = False
+        self.num_nan_guard_steps: int = 0  # cộng dồn xuyên suốt đời optimizer (nhiều round)
 
     @classmethod
     def from_config(cls, params, cfg: MaliciousSGDConfig) -> "MaliciousSGD":
@@ -215,7 +220,7 @@ class MaliciousSGD(torch.optim.Optimizer):
         # ---- PASS 1: tính v_adj theo ĐÚNG công thức mục 5.3 cho MỌI tham
         # số có gradient, CHƯA áp dụng vào p.data và CHƯA lưu vào state --
         # cần gom hết lại trước để tính norm TOÀN CỤC ở PASS 2.
-        pending: list[tuple[torch.nn.Parameter, dict, torch.Tensor]] = []
+        pending: list[tuple[torch.nn.Parameter, dict, torch.Tensor, bool]] = []
         max_velocity_norm = None
         for group in self.param_groups:
             beta = group["beta"]
@@ -253,18 +258,55 @@ class MaliciousSGD(torch.optim.Optimizer):
 
                     v_adj = r * v_prev_adj
 
-                pending.append((p, group, v_adj))
+                # ---- THÊM 2026-12-25: NaN/Inf guard, KHÔNG đổi hành vi/số
+                # học khi v_adj hữu hạn (kỳ vọng ở runs 1-2 hiện tại) -- chỉ
+                # kích hoạt khi thực sự có NaN/Inf. Lý do cần guard: nếu 1
+                # toạ độ v_adj là NaN (vd gradient spike đột biến khiến
+                # loss_poison -> NaN), total_norm_sq ở PASS 2 bên dưới
+                # (tổng bình phương rồi sqrt) cũng sẽ thành NaN, và so sánh
+                # `total_norm > max_velocity_norm` với NaN LUÔN trả về False
+                # trong Python/torch -- nghĩa là cơ chế clip ở PASS 2 KHÔNG
+                # kích hoạt dù lẽ ra phải clip, NaN được áp thẳng vào p.data
+                # VÀ lưu vào state["v_adj"], rồi lan ra vĩnh viễn ở mọi
+                # bước/round sau (giống đúng cơ chế "clip cả state" mô tả ở
+                # docstring __init__, nhưng theo chiều ngược: nếu không chặn
+                # ở đây thì NaN cũng được "lưu lại" y hệt cách v_adj hợp lệ
+                # được lưu lại). Sửa bằng cách thay các toạ độ không hữu hạn
+                # bằng 0 (coi như bước đó không đóng góp gì vào cập nhật
+                # tham số cho riêng toạ độ bị NaN/Inf, các toạ độ hữu hạn
+                # khác của CÙNG tensor không bị đụng tới) TRƯỚC khi đưa vào
+                # `pending` -- tức trước cả PASS 2 (clip norm toàn cục) và
+                # trước khi lưu vào state, nhất quán với cách max_velocity_norm
+                # xử lý ở trên.
+                finite_mask = torch.isfinite(v_adj)
+                if not bool(finite_mask.all()):
+                    v_adj = torch.where(finite_mask, v_adj, torch.zeros_like(v_adj))
+                    nan_guard_triggered_this_step = True
+                else:
+                    nan_guard_triggered_this_step = False
+
+                pending.append((p, group, v_adj, nan_guard_triggered_this_step))
 
         # ---- PASS 2: clip NORM TOÀN CỤC (nối mọi tensor v_adj lại, giống
         # torch.nn.utils.clip_grad_norm_) RỒI MỚI áp dụng + lưu state (xem
         # docstring __init__ về lý do phải clip CẢ state, không chỉ bước
         # cập nhật tham số).
         if pending:
-            total_norm_sq = sum(v.double().pow(2).sum() for _, _, v in pending)
+            total_norm_sq = sum(v.double().pow(2).sum() for _, _, v, _ in pending)
             total_norm = float(total_norm_sq.sqrt().item())
         else:
             total_norm = 0.0
         self.last_step_velocity_norm = total_norm
+
+        # ---- Diagnostics NaN/Inf guard (xem ghi chú PASS 1 ở trên): tổng
+        # hợp lại thành 1 cờ/bộ đếm cấp-step, giống hệt last_step_clipped/
+        # num_clipped_steps. KHÔNG ảnh hưởng total_norm/clip_coef ở trên vì
+        # v_adj trong `pending` đã được sanitize (toạ độ NaN/Inf -> 0) TỪ
+        # PASS 1, trước khi total_norm_sq được tính ở đây.
+        nan_guard_triggered = any(flag for _, _, _, flag in pending)
+        self.last_step_nan_guard_triggered = nan_guard_triggered
+        if nan_guard_triggered:
+            self.num_nan_guard_steps += 1
 
         clip_coef = 1.0
         clipped = False
@@ -275,7 +317,7 @@ class MaliciousSGD(torch.optim.Optimizer):
         if clipped:
             self.num_clipped_steps += 1
 
-        for p, group, v_adj in pending:
+        for p, group, v_adj, _ in pending:
             if clipped:
                 v_adj = v_adj * clip_coef
             state = self.state[p]

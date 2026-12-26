@@ -147,6 +147,16 @@ class ByzantineClientConfig:
     # attack.cc_malicious_lora_sgd.MaliciousSGD.__init__ (sửa NaN do velocity
     # tăng không giới hạn, r_min=1.0 không cho co lại). None = tắt hẳn.
     max_velocity_norm: Optional[float] = 10.0
+    # THÊM 2026-12-25, KHÔNG thuộc bảng mục 8, mặc định False = giữ NGUYÊN
+    # hành vi hiện tại (velocity KHÔNG reset giữa round, đúng mục 5.3, xem
+    # docstring class attack.cc_malicious_lora_sgd.MaliciousSGD). CHỈ dùng
+    # cho ablation (lần chạy 3): True -> gọi malicious_optimizer.reset_velocity_state()
+    # ngay tại điểm resync (A_t,B_t) đầu main malicious run mỗi round, xem
+    # train_byzantine_client bên dưới -- mục tiêu là cô lập xem việc reset
+    # vận tốc mỗi round có giải quyết vấn đề vận tốc bùng nổ (mục 5.3 vs
+    # code gốc Fu et al., xem phát hiện 2026-12-25) tốt hơn so với hạ
+    # r_max/cho phép r_min<1 (lần chạy 4) hay không.
+    reset_velocity_each_round: bool = False
 
 
 def _run_local_epochs(
@@ -251,19 +261,6 @@ def _run_local_epochs(
                 loss_poison = torch.zeros((), device=loss_clean.device)
 
             optimizer.step()
-            # Log velocity norm batch ĐẦU TIÊN sau resync tham số mỗi round
-            # (để kiểm chứng giả thuyết velocity "lạc hướng" sau FedAvg) --
-            # chỉ MaliciousSGD có 2 thuộc tính này, AdamW benign không có.
-            if (
-                num_batches == 0  # trước dòng num_batches += 1 bên dưới -> đây là batch thứ 1
-                and epoch == start_epoch
-                and hasattr(optimizer, "last_step_velocity_norm")
-            ):
-                print(
-                    f"[{role_tag}] batch đầu tiên của round (sau resync tham số): "
-                    f"velocity norm={optimizer.last_step_velocity_norm:.4f} "
-                    f"clipped={optimizer.last_step_clipped}"
-                )
 
             running_loss_clean += loss_clean.item()
             running_loss_poison += loss_poison.item()
@@ -280,6 +277,17 @@ def _run_local_epochs(
                     f"[{role_tag}] batch {num_batches}: velocity norm="
                     f"{optimizer.last_step_velocity_norm:.4f} VƯỢT max_velocity_norm "
                     f"-> đã clip (tổng số lần clip từ đầu tới giờ: {optimizer.num_clipped_steps})"
+                )
+            # ---- THÊM 2026-12-25: cảnh báo NaN/Inf guard (xem
+            # attack.cc_malicious_lora_sgd.MaliciousSGD.step()) -- CHỈ
+            # MaliciousSGD có thuộc tính này (AdamW của benign client không
+            # có), và chỉ in khi guard THỰC SỰ kích hoạt (kỳ vọng KHÔNG xảy
+            # ra ở lần chạy 1/2 hiện tại).
+            if getattr(optimizer, "last_step_nan_guard_triggered", False):
+                print(
+                    f"[{role_tag}] batch {num_batches}: PHÁT HIỆN NaN/Inf trong v_adj "
+                    f"-> đã thay bằng 0 ở các toạ độ liên quan (tổng số lần từ đầu tới giờ: "
+                    f"{optimizer.num_nan_guard_steps})"
                 )
             if hasattr(pbar, "set_postfix"):
                 pbar.set_postfix(
@@ -423,6 +431,21 @@ def train_byzantine_client(
         print(f"[byzantine {round_tag}] resume: main malicious run tiếp tục từ epoch {resume_main_start_epoch + 1}")
     else:
         set_lora_state_dict(model, global_lora_state)  # reset lại về (A_t,B_t) trước main run
+        # ---- THÊM 2026-12-25 (ablation lần chạy 3, xem docstring
+        # ByzantineClientConfig.reset_velocity_each_round): CHỈ reset ở
+        # nhánh "bắt đầu main run MỚI tại round này" (tức KHÔNG phải resume
+        # giữa chừng main run dở dang -- resume dùng nhánh if ở trên, nạp
+        # lại đúng optimizer state đã lưu, không được đụng vào) -- đây
+        # chính xác là "điểm resync" (ngay sau khi set_lora_state_dict đồng
+        # bộ (A_t,B_t) mới từ Server, trước khi chạy batch đầu tiên của main
+        # run). Mặc định reset_velocity_each_round=False -> KHÔNG vào nhánh
+        # này -> hành vi giữ NGUYÊN 100% như lần chạy 1/2 hiện tại.
+        if cfg.reset_velocity_each_round:
+            malicious_optimizer.reset_velocity_state()
+            print(
+                f"[byzantine {round_tag}] reset_velocity_each_round=True -> đã reset "
+                f"vận tốc malicious_optimizer tại điểm resync (ablation lần chạy 3)"
+            )
     model.to(device)
     model.train()
 
