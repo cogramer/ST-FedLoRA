@@ -332,7 +332,23 @@ class MaliciousSGD(torch.optim.Optimizer):
         một biến thể phụ) -- KHÔNG gọi hàm này trong luồng thực nghiệm chính,
         vì đề cương yêu cầu vận tốc được duy trì xuyên suốt (xem docstring
         class ở trên)."""
-        self.state = {}
+        # ---- SỬA 2027-01-01: BUG xác nhận qua log thật (lần chạy 3,
+        # reset_velocity_each_round) -- `self.state` do torch.optim.Optimizer
+        # khởi tạo là `collections.defaultdict(dict)` (tự tạo dict rỗng khi
+        # gặp key/param CHƯA từng thấy), và `step()` ở trên dựa THẲNG vào
+        # tính chất này: `state = self.state[p]` rồi mới kiểm tra
+        # `"v_adj" not in state`. Gán đè `self.state = {}` (dict THƯỜNG) làm
+        # MẤT tính chất defaultdict -- lần step() kế tiếp, `self.state[p]`
+        # với p CHƯA có trong dict thường sẽ raise `KeyError` NGAY LẬP TỨC,
+        # trước cả khi chạm dòng kiểm tra "v_adj" not in state (đúng khớp
+        # traceback thật: "KeyError: Parameter containing: ..." tại dòng
+        # `state = self.state[p]`, ngay sau dòng log "đã reset vận tốc...").
+        # Dùng `.clear()` thay vì gán đè: xoá sạch nội dung NHƯNG giữ nguyên
+        # `default_factory=dict` của defaultdict, nên hành vi step() sau
+        # reset giống HỆT lần đầu optimizer được tạo (mọi param coi như
+        # "bước local đầu tiên", v_adj khởi tạo lại từ 0 -- đúng ý nghĩa
+        # "reset vận tốc" ban đầu, chỉ khác cách xoá).
+        self.state.clear()
 
 
 # ---------------------------------------------------------------------------
