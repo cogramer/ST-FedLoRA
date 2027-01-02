@@ -290,10 +290,21 @@ def _run_local_epochs(
                     f"{optimizer.num_nan_guard_steps})"
                 )
             if hasattr(pbar, "set_postfix"):
-                pbar.set_postfix(
-                    loss_clean=f"{running_loss_clean / num_batches:.4f}",
-                    loss_poison=f"{running_loss_poison / num_batches:.4f}",
-                )
+                # ---- THÊM 2027-01-02: in velocity norm HIỆN TẠI (TRƯỚC clip)
+                # kèm theo loss MỖI BATCH (không chỉ khi v_adj vượt ngưỡng clip
+                # như 2 khối print ở trên) -- theo yêu cầu user để quan sát xu
+                # hướng tăng/bão hoà của velocity theo batch, phục vụ hiệu
+                # chỉnh r_max/max_velocity_norm. Chỉ MaliciousSGD có thuộc
+                # tính này (benign client AdamW không có) nên dùng getattr an
+                # toàn; "n/a" nếu optimizer không phải MaliciousSGD.
+                postfix = {
+                    "loss_clean": f"{running_loss_clean / num_batches:.4f}",
+                    "loss_poison": f"{running_loss_poison / num_batches:.4f}",
+                }
+                velocity_norm = getattr(optimizer, "last_step_velocity_norm", None)
+                if velocity_norm is not None:
+                    postfix["v_norm"] = f"{velocity_norm:.4f}"
+                pbar.set_postfix(**postfix)
 
         avg_clean = running_loss_clean / num_batches if num_batches > 0 else float("nan")
         avg_poison = running_loss_poison / num_batches if num_batches > 0 else float("nan")
